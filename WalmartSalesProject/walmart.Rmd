@@ -1,0 +1,192 @@
+---
+title: Predicting Weekly Walmart Sales Using Statistical, ML, and Hierarchical Forecasting Methods
+author: "Amruta Pawar"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    df_print: paged
+    number_sections: true
+  pdf_document:
+    toc: true
+    number_sections: true
+fontsize: 11pt
+geometry: margin=1in
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+library(tidyverse)
+library(lubridate)
+library(data.table)
+library(janitor)
+library(zoo)
+library(ggplot2)
+library(forecast)
+library(ranger)
+library(xgboost)
+library(caret)
+library(gridExtra)
+library(scales)
+
+# --------------------------------------------------------
+# LOAD DATA
+# --------------------------------------------------------
+
+train <- fread("train.csv/train.csv") %>% clean_names()
+features <- fread("features.csv/features.csv") %>% clean_names()
+stores <- fread("stores.csv") %>% clean_names()
+
+# --------------------------------------------------------
+# FIX DATE FORMAT
+# --------------------------------------------------------
+
+train$date <- ymd(train$date)
+features$date <- ymd(features$date)
+
+# --------------------------------------------------------
+# MERGE DATASETS
+# --------------------------------------------------------
+
+df <- train %>%
+  left_join(features, by = c("store", "date")) %>%
+  left_join(stores, by = "store")
+
+# --------------------------------------------------------
+# FIX DUPLICATE HOLIDAY COLUMNS
+# --------------------------------------------------------
+
+df <- df %>%
+  mutate(is_holiday = is_holiday.x) %>% 
+  select(-is_holiday.x, -is_holiday.y)
+
+# --------------------------------------------------------
+# CREATE ADDITIONAL FEATURES
+# --------------------------------------------------------
+
+df <- df %>%
+  arrange(store, dept, date) %>%
+  mutate(
+    month = month(date),
+    week = isoweek(date),
+    year = year(date),
+    lag1 = lag(weekly_sales, 1),
+    lag2 = lag(weekly_sales, 2),
+    lag4 = lag(weekly_sales, 4),
+    roll4 = rollmean(weekly_sales, 4, fill = NA, align = "right"),
+    roll12 = rollmean(weekly_sales, 12, fill = NA, align = "right")
+  )
+
+# --------------------------------------------------------
+# PLOT 1: WEEKLY SALES TREND
+# --------------------------------------------------------
+
+p1 <- df %>% 
+  group_by(date) %>% 
+  summarize(avg_sales = mean(weekly_sales, na.rm = TRUE)) %>%
+  ggplot(aes(date, avg_sales)) +
+  geom_line(color="steelblue") +
+  labs(title="Average Weekly Sales Over Time",
+       y="Average Sales")
+
+p1
+
+# --------------------------------------------------------
+# PLOT 2: HOLIDAY VS NON-HOLIDAY SALES
+# --------------------------------------------------------
+
+p2 <- df %>% 
+  group_by(is_holiday) %>% 
+  summarize(avg_sales = mean(weekly_sales, na.rm=TRUE)) %>%
+  ggplot(aes(is_holiday, avg_sales, fill = is_holiday)) +
+  geom_col() +
+  labs(title="Holiday vs Non-Holiday Average Sales")
+
+p2
+
+# --------------------------------------------------------
+# T-TEST FOR HOLIDAY SALES DIFFERENCE
+# --------------------------------------------------------
+
+t.test(weekly_sales ~ is_holiday, data = df)
+
+# --------------------------------------------------------
+# CORRELATIONS
+# --------------------------------------------------------
+
+cor(df$weekly_sales, df$temperature, use="complete.obs")
+cor(df$weekly_sales, df$fuel_price, use="complete.obs")
+cor(df$weekly_sales, df$unemployment, use="complete.obs")
+
+# --------------------------------------------------------
+# TIME SERIES (STORE 1, DEPT 1)
+# --------------------------------------------------------
+
+ts_data <- df %>% filter(store == 1, dept == 1) %>% arrange(date)
+
+ts <- ts(ts_data$weekly_sales, frequency = 52)
+
+fit_arima <- auto.arima(ts)
+
+summary(fit_arima)
+
+# --------------------------------------------------------
+# RANDOM FOREST MODEL
+# --------------------------------------------------------
+
+rf_df <- df %>% drop_na(lag1, lag2, lag4)
+
+rf_model <- ranger(
+  weekly_sales ~ store + dept + week + year + lag1 + lag2 + lag4 +
+    temperature + fuel_price + unemployment,
+  data = rf_df,
+  importance = "impurity"
+)
+
+rf_model$variable.importance
+
+# --------------------------------------------------------
+# XGBOOST MODEL
+# --------------------------------------------------------
+
+xgb_df <- rf_df %>%
+  select(weekly_sales, store, dept, week, year,
+         lag1, lag2, lag4, temperature, fuel_price, unemployment)
+
+train_matrix <- xgb.DMatrix(
+  data = as.matrix(xgb_df %>% select(-weekly_sales)),
+  label = xgb_df$weekly_sales
+)
+
+xgb_model <- xgboost(
+  data = train_matrix,
+  nrounds = 200,
+  objective = "reg:squarederror",
+  eta = 0.05,
+  max_depth = 8,
+  verbose = 0
+)
+
+xgb_model
+
+# --------------------------------------------------------
+# STORE-LEVEL FORECAST
+# --------------------------------------------------------
+
+store_ts <- df %>%
+  group_by(date) %>%
+  summarize(total_sales = sum(weekly_sales, na.rm=TRUE))
+
+store_ts <- ts(store_ts$total_sales, frequency = 52)
+
+fit_store <- auto.arima(store_ts)
+
+forecast_store <- forecast(fit_store, h=12)
+
+autoplot(forecast_store) +
+  labs(title="12-Week Store-Level Forecast")
+
+accuracy(fit_arima)
+
+```
